@@ -9,6 +9,10 @@ Not in the repository: `shaders/replace/*.hlsl|.views|.interface|.hlsli` are lar
 of the title's own shader programs, which `docs/asset-policy.md` keeps out. The build reads
 them from `LARP_SHADERS_DIR` (on the owner's PC: `C:/path/to/larp-shaders`).
 
+The opt-in native high-rate presentation queue draws on the approaches of janvitos and
+nikitronick-crypto (larpcity/larp #1232 and #4297), and the deadline adjustment by owsware
+and RussianSanta12 (#2577), under the larp project's GPL-3.0-or-later licence.
+
 Third-party code shipped by larp:
 - D3D12 Memory Allocator (AMD, MIT): `crates/larp-gpu/d3d12ma/` (`LICENSE.txt`, `NOTICES.txt`).
 - NVIDIA Image Scaling (NVIDIA, MIT): `crates/larp-gpu/src/nis/NIS_Scaler.h`.

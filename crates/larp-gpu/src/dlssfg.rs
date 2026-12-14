@@ -4,17 +4,18 @@
 //! is linked) or through NVIDIA Streamline where `LARP_FG_BACKEND=streamline`
 //! asks for it ([`crate::streamline`]), or AMD's FSR frame generation
 //! ([`crate::fsrfg`]). How many frames are generated to each of
-//! the title's (none, or one, two or three: 2x to 4x) and by which
+//! the title's (none, or one to five for 2x to 6x) and by which
 //! generator are asked for at any time ([`ask`], [`ask_generator`], from the
 //! layer's settings: at the start and from its menu), within what the
-//! generator offers ([`offered`]: DLSS up to three, FSR one); off until
+//! generator offers ([`offered`], up to five for native NGX, one for FSR). Off until
 //! asked. Unless one is named, DLSS generates where NGX (or Streamline, when
 //! it is the backend) offers it, else FSR where AMD's runtime does; DLSS (or
 //! Skodar) named where NGX (or Streamline) says it is not there (RTX 20/30
 //! without the MFG Unlocker, GTX) is that default's too ([`pick`]). The only
 //! limits on the count are the hardware's: DLSS 2x on RTX 20/30 (with the
 //! unlocker), 3x and 4x where NGX or Streamline say so (RTX 50, RTX 40
-//! unlocked), FSR 2x; and the safety net of [`small_card`]. Either
+//! unlocked), 5x and 6x on RTX 50 where NGX offers them, FSR 2x,
+//! and the safety net of [`small_card`]. Either
 //! generator works with either of the layer's upscalers: both answer the
 //! title's upscaler dispatch, which gives frame generation its inputs.
 //!
@@ -44,7 +45,9 @@
 //! this one are generated on a list of ours and the first is shown at once; the others
 //! and the title's own picture, kept in a texture of ours, are shown at
 //! even steps of the title's frame time by a thread of ours ([`pacer`]).
-//! The title's present call never waits for any of it.
+//! On the dedicated output queue at native 5x and 6x, all pictures wait
+//! for their generation fence. Overlapping batches use independent picture
+//! sets so the next CPU present cannot overwrite or cancel the previous one.
 //!
 //! Where the title presents more planes than its picture (`crate::planes`:
 //! its interface, of another size), frames are generated from the picture
@@ -86,6 +89,9 @@
 //! meanwhile, and the other does not take over.
 
 use std::collections::VecDeque;
+mod cadence;
+pub(crate) mod output;
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
@@ -132,8 +138,19 @@ mod hdr_tests {
     }
 }
 
-/// The most frames generated to one of the title's (a 4x rate).
+/// Shared ceiling for the existing 4x paths, including MVFG, Skodar and Streamline.
 pub(crate) const MOST_GENERATED: u32 = 3;
+
+/// One rendered frame plus at most five generated frames on native NGX.
+const NGX_MOST_GENERATED: u32 = 5;
+
+/// Only extend the ceiling for a recognised Blackwell adapter. Capability queries that
+/// return fewer frames still win. The memory and older-card limits remain in most_now.
+fn native_ngx_count(vendor: u32, device: u32, reported: u32) -> u32 {
+    let blackwell = crate::vendor::ada_or_blackwell(vendor, device) && !crate::vendor::ada(vendor, device);
+    let limit = if blackwell { NGX_MOST_GENERATED } else { MOST_GENERATED };
+    reported.clamp(1, limit)
+}
 
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -345,6 +362,9 @@ fn why_most(generator: Generator, most: u32) -> &'static str {
         Generator::Dlss | Generator::Skodar if crate::vendor::turing_or_ampere(vendor, device) => {
             "DLSS frame generation makes 2x on RTX 20/30 cards (MVFG makes up to 4x)"
         }
+        Generator::Dlss | Generator::Skodar if asked() > MOST_GENERATED => {
+            "5x and 6x require LARP_FG_PRESENT_QUEUE=1 and native DLSS (NGX) on RTX 50 with a compatible driver and model"
+        }
         Generator::Dlss | Generator::Skodar => {
             "DLSS 3x and 4x need an RTX 50 card, or an RTX 40 with the MFG Unlocker or with the row RTX 40: DLSS 3x and 4x on \
              (MVFG makes up to 4x)"
@@ -387,7 +407,9 @@ fn small_card_lifted() -> bool {
 /// [`most_now`] with what Streamline said (`said`, 0: nothing).
 fn most_of(generator: Generator, offered: u32, said: u32) -> u32 {
     match (generator, said) {
-        (Generator::Dlss, said) if said != 0 => said.min(MOST_GENERATED),
+        // The initial offer is already bounded by its backend in available_dlss.
+        (Generator::Dlss, 0) => offered.min(NGX_MOST_GENERATED),
+        (Generator::Dlss, current) => current.min(MOST_GENERATED),
         _ => offered.min(MOST_GENERATED),
     }
 }
@@ -395,10 +417,17 @@ fn most_of(generator: Generator, offered: u32, said: u32) -> u32 {
 /// The swap chain's back buffers for frame generation that shows up to
 /// `most` generated frames and the title's own for each of its frames:
 /// two where it is one (2x) or none, else one more than the frames shown
-/// per frame of the title (3x: 4, 4x: 5), so that presents at even steps
+/// per frame of the title (3x through 6x take 4 through 7), so that presents
 /// do not wait on a buffer the screen still holds.
 fn buffers_for(most: u32) -> u32 {
     if most > 1 { most + 2 } else { 2 }
+}
+
+/// Keep the original buffer budget through 4x. At creation, reserve extra back buffers
+/// only for a requested higher rate. A later menu change can reuse the existing chain.
+/// Interpolated textures are independent and are resized live by pictures_for.
+fn dlss_buffers(offered: u32, requested: u32) -> u32 {
+    buffers_for(offered.min(requested.clamp(MOST_GENERATED, NGX_MOST_GENERATED)))
 }
 
 /// The back buffers the swap chain is made with ([`buffers_for`]) by what
@@ -414,7 +443,14 @@ pub(crate) fn swap_chain_buffers() -> u32 {
     } else {
         let most = |g: Generator| OFFERED[g.index()].get().and_then(|r| r.as_ref().ok().copied()).unwrap_or(1);
         // MVFG makes up to 4x on any card: its count where it is the one named.
-        buffers_for(if ASKED_GENERATOR.load(Relaxed) == 3 { most(Generator::Mvfg) } else { most(Generator::Dlss) })
+        if ASKED_GENERATOR.load(Relaxed) == 3 {
+            buffers_for(most(Generator::Mvfg))
+        } else {
+            // A saved 6x request can coexist with FSR, a smaller card, or a driver cap.
+            // Use the effective rate before spending any extra memory on the swap chain.
+            let extra = if asked() > MOST_GENERATED { wanted().1 } else { 0 };
+            dlss_buffers(most(Generator::Dlss), extra)
+        }
     };
     needed.max(at_least)
 }
@@ -499,7 +535,7 @@ fn pick(asked: u32, nvidia: bool, skodar_ok: bool, can: impl Fn(Generator) -> bo
 }
 
 /// The generator that generates when frames are asked for, and the most
-/// frames it can generate to one of the title's (DLSS 1 to 3, FSR 1); or
+/// frames it can generate to one of the title's (native DLSS 1 to 5, FSR 1), or
 /// why there is no frame generation in this run (no upscaler of the
 /// layer's, no camera hook, no Streamline, no AMD runtime, given up after
 /// failures, ...).
@@ -519,7 +555,7 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// any thread at any time; taken at the title's next present. What will be
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
-    ASKED.store(count.min(MOST_GENERATED), Relaxed);
+    ASKED.store(count.min(NGX_MOST_GENERATED), Relaxed);
     wanted().1
 }
 
@@ -766,7 +802,13 @@ fn available_dlss() -> Result<u32, String> {
         return Ok(crate::streamline::dlssg_state().map_or(1, |(_, _, most)| most.clamp(1, MOST_GENERATED)));
     }
     let ngx = crate::dlss::ngx().ok_or("NGX is not ready (DLSS's line says why)")?;
-    ngx.fg.clone().map(|most| most.clamp(1, MOST_GENERATED))
+    ngx.fg.clone().map(|most| {
+        if output::enabled() {
+            native_ngx_count(crate::vendor::vendor(), crate::vendor::device(), most)
+        } else {
+            most.clamp(1, MOST_GENERATED)
+        }
+    })
 }
 
 /// The most frames Skodar's frame generation makes to one of the title's,
@@ -1409,6 +1451,83 @@ fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(S
     None
 }
 
+/// The old paths wait at most a quarter of a frame. At 5x and 6x leave a fraction
+/// of the first display slot free, as in LARP's anchor_wait_cap.
+fn ready_wait_budget(interval: Duration, pending: u32) -> Duration {
+    if pending <= MOST_GENERATED {
+        return interval / 4;
+    }
+    let slot = interval / (pending + 1);
+    slot.saturating_sub((slot / 4).min(Duration::from_millis(1)))
+}
+
+/// Adapted from larpcity/larp#2577 (owsware and RussianSanta12) for the new rates.
+/// Generated(0) was submitted already. At 5x/6x spread the rest over the time left
+/// until the original title deadline. A late wakeup is handled by take_due.
+fn apply_ready_delay(waiting: &mut VecDeque<(Instant, Shown)>, start: Instant, delay: Duration) {
+    let pending = waiting.len() as u32;
+    if pending <= MOST_GENERATED {
+        for (at, _) in waiting {
+            *at += delay;
+        }
+        return;
+    }
+    let Some(&(deadline, _)) = waiting.back() else { return };
+    let ready = (start + delay).min(deadline);
+    let remaining = deadline.saturating_duration_since(ready);
+    for (i, (at, _)) in waiting.iter_mut().enumerate() {
+        *at = ready + remaining * (i as u32 + 1) / pending;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn high_rates_keep_the_title_deadline_and_skip_expired_outputs() {
+    let start = Instant::now();
+    let ms = Duration::from_millis;
+    let batch = |n: u32| {
+        let mut q = VecDeque::new();
+        let step = ms(60) / (n + 1);
+        for i in 1..n {
+            q.push_back((start + step * i, Shown::Generated(i as usize)));
+        }
+        q.push_back((start + step * n, Shown::Kept));
+        q
+    };
+    for n in 1..=3 {
+        let mut q = batch(n);
+        let old = q.clone();
+        assert_eq!(ready_wait_budget(ms(60), n), ms(15));
+        apply_ready_delay(&mut q, start, ms(3));
+        for ((at, kind), (before, original)) in q.into_iter().zip(old) {
+            assert_eq!(at, before + ms(3));
+            assert!(kind == original);
+        }
+    }
+    assert_eq!(ready_wait_budget(ms(6), 5), Duration::from_micros(750));
+    for n in [4, 5] {
+        let mut q = batch(n);
+        let deadline = q.back().unwrap().0;
+        let delay = ms(u64::from(n));
+        assert_eq!(ready_wait_budget(ms(60), n), ms(60) / (n + 1) - ms(1));
+        apply_ready_delay(&mut q, start, delay);
+        let step = if n == 4 { ms(11) } else { ms(9) };
+        for i in 1..n {
+            let due = start + delay + step * i;
+            assert_eq!(q.front().unwrap().0, due);
+            assert!(take_due(&mut q, due) == Some((Shown::Generated(i as usize), 0)));
+        }
+        assert_eq!(q.back().unwrap().0, deadline);
+        assert!(take_due(&mut q, deadline) == Some((Shown::Kept, 0)));
+        assert!(q.is_empty());
+
+        let mut late = batch(n);
+        apply_ready_delay(&mut late, start, ms(70));
+        assert!(take_due(&mut late, start + ms(70)) == Some((Shown::Kept, u64::from(n - 1))));
+        assert!(late.is_empty());
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn late_pacer_skips_only_superseded_generated_pictures() {
@@ -1430,12 +1549,31 @@ fn late_pacer_skips_only_superseded_generated_pictures() {
 
 #[cfg(test)]
 #[test]
+fn high_rates_require_a_native_blackwell_offer() {
+    use crate::vendor::NVIDIA;
+    for reported in 0..=6 {
+        let most = native_ngx_count(NVIDIA, 0x2b85, reported);
+        assert_eq!(most, reported.clamp(1, 5));
+        assert_eq!(most_of(Generator::Dlss, most, 0), most);
+        assert_eq!(4.min(most_of(Generator::Dlss, most, 0)), reported.clamp(1, 4));
+    }
+    for (vendor, id) in [(NVIDIA, 0x2684), (NVIDIA, 0x2204), (NVIDIA, 0), (0, 0x2b85)] {
+        assert_eq!(native_ngx_count(vendor, id, 5), 3);
+    }
+    assert_eq!(native_ngx_count(NVIDIA, 0x2c02, u32::MAX), 5);
+    assert_eq!(most_of(Generator::Dlss, 5, 1), 1);
+    assert_eq!(most_of(Generator::Dlss, 5, 5), 3);
+    assert_eq!(most_of(Generator::Skodar, 5, 0), 3);
+    assert_eq!(most_of(Generator::Mvfg, 5, 0), 3);
+}
+
+#[cfg(test)]
+#[test]
 fn counts_are_held_to_what_the_card_generates() {
-    // NGX's or Streamline's most at the start: RTX 50 says 3 (or 5 with a
-    // 6x model; larp's most is 4x), RTX 40 says 1.
+    // A 6x-capable native model can offer five generated frames on RTX 50.
     assert_eq!(most_of(Generator::Dlss, 3, 0), 3);
     assert_eq!(most_of(Generator::Dlss, 1, 0), 1);
-    assert_eq!(most_of(Generator::Dlss, 5, 0), MOST_GENERATED);
+    assert_eq!(most_of(Generator::Dlss, 5, 0), 5);
     // What Streamline said since wins, held to 4x.
     assert_eq!(most_of(Generator::Dlss, 1, 5), MOST_GENERATED);
     assert_eq!(most_of(Generator::Dlss, 3, 1), 1);
@@ -1544,6 +1682,12 @@ fn swap_chain_has_a_buffer_for_each_shown_picture() {
     // 3x and 4x: the frames shown per frame of the title, and one more.
     assert_eq!(buffers_for(2), 4);
     assert_eq!(buffers_for(3), 5);
+    assert_eq!(dlss_buffers(5, 0), 5);
+    assert_eq!(dlss_buffers(5, 3), 5);
+    assert_eq!(dlss_buffers(5, 4), 6);
+    assert_eq!(dlss_buffers(5, 5), 7);
+    assert_eq!(dlss_buffers(4, 5), 6);
+    assert_eq!(dlss_buffers(1, 5), 2);
 }
 
 #[cfg(test)]
@@ -1561,6 +1705,9 @@ fn swap_buffers_switch_is_held_to_two_to_four() {
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
     swap_chain: IDXGISwapChain3,
+    output: Option<output::Link>,
+    schedule: cadence::Schedule,
+    sets: [Option<Arc<Pictures>>; cadence::SETS],
     /// The size and format of the swap chain's buffers.
     window: ([u32; 2], DXGI_FORMAT),
     fence: ID3D12Fence,
@@ -1611,6 +1758,9 @@ impl Presenting {
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
         Some(Presenting {
             swap_chain: swap_chain.clone(),
+            output: None,
+            schedule: cadence::Schedule::default(),
+            sets: Default::default(),
             window,
             fence,
             sent: 0,
@@ -1697,6 +1847,10 @@ impl Presenting {
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown) {
         let Some(pictures) = self.pictures.clone() else { return };
+        self.show_picture(host, &pictures, shown, self.sent, 0);
+    }
+
+    fn show_picture(&mut self, host: &Host, pictures: &Arc<Pictures>, shown: Shown, ready: u64, slot: usize) -> bool {
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1706,15 +1860,14 @@ impl Presenting {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
-        let Ok(back) = back else { return };
+        let Ok(back) = back else { return false };
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
             && !crate::planes::exposure_active()
             && crate::planes::aspect_viewport(size).is_none();
-        // The layer's panel over the picture, if one shows: its buffer.
-        let mut panel = None;
-        let ran = self.run(host, |list| {
+        let record = |list: &ID3D12GraphicsCommandList| {
+            let mut panel = None;
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -1753,29 +1906,51 @@ impl Presenting {
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
-        });
-        if let Some(panel) = panel {
-            // Until that list has run (or at once, if it did not).
-            self.retire(Box::new(panel));
-        }
-        if ran {
-            self.present();
+            panel
+        };
+        let ran = if let Some(output) = &self.output {
+            held(output).submit(&self.fence, ready, slot, |list| (pictures.clone(), record(list)))
+                .inspect_err(|e| tracing::warn!(error = %e, "FG: submitting a display picture failed")).is_ok()
+        } else {
+            let mut panel = None;
+            let ran = self.run(host, |list| { panel = record(list); });
+            if let Some(panel) = panel { self.retire(Box::new(panel)); }
+            ran
+        };
+        ran && self.present()
+    }
+
+    fn send_scheduled(&mut self, host: &Host, pic: cadence::Picture, forced: bool) {
+        if pic.skipped != 0 { dropped(pic.skipped); }
+        let pictures = self.sets[pic.slot].as_ref().expect("a pending batch owns its picture set").clone();
+        let ok = self.show_picture(host, &pictures, pic.shown, pic.fence, pic.slot);
+        self.schedule.sent(Instant::now(), pic, ok, forced);
+    }
+
+    fn finish_oldest(&mut self, host: &Host) {
+        if let Some(pic) = self.schedule.finish_oldest() {
+            LATE.fetch_add(1, Relaxed);
+            self.send_scheduled(host, pic, true);
         }
     }
 
-    fn present(&self) {
+    fn present(&self) -> bool {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         // The frame cap (`crate::framecap`): each picture is a present here.
         crate::framecap::pace(false, false);
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        let result = unsafe { self.swap_chain.Present(0, crate::host::present_flags()) };
+        crate::host::presented(result);
         PRESENTED.fetch_add(1, Relaxed);
         PRESENTS_RUN.fetch_add(1, Relaxed);
+        result.0 == 0
     }
 
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
+        while !self.schedule.is_empty() { self.finish_oldest(host); }
+        self.schedule.reset_timing();
         self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
@@ -1793,12 +1968,14 @@ impl Presenting {
 
     /// Waits until every list of ours has run (bounded: a removed device
     /// never signals).
-    fn wait(&self) {
+    fn wait(&self) -> bool {
         let until = Instant::now() + Duration::from_secs(2);
         // SAFETY: our fence.
         while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
             std::thread::sleep(Duration::from_micros(200));
         }
+        // SAFETY: the same live fence. A timeout is not evidence of completion.
+        unsafe { self.fence.GetCompletedValue() >= self.sent }
     }
 
     /// Our pictures for a frame of this size and format, with `count`
@@ -2101,12 +2278,13 @@ fn switch(
         return current;
     }
     if wanted == 0 {
-        if let Some(mut p) = presenting.take() {
+        if let Some(p) = presenting.as_mut() {
             // The last frame's own picture before the caller presents this
             // one; then nothing of ours runs when all of it is released.
             p.catch_up(host);
-            p.wait();
+            if !p.wait() { return 0; }
         }
+        *presenting = None;
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
         RUNNING.store(0, Relaxed);
@@ -2156,6 +2334,7 @@ fn switch(
 pub(crate) fn present(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
+    output: Option<&output::Link>,
     shown: &crate::resource::HostTexture,
     over: &[Over],
     size: [u32; 2],
@@ -2217,8 +2396,19 @@ pub(crate) fn present(
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
     }
-    // What still waits is shown in the window as it was when it was made.
-    p.catch_up(host);
+    p.output = output.cloned();
+    let paced = output.is_some() && generator == Generator::Dlss && each > MOST_GENERATED;
+    // Cross a mode boundary in order. During continuous high-rate operation,
+    // only ring exhaustion, never a new CPU frame alone, forces a handoff.
+    if !paced || p.anew {
+        p.catch_up(host);
+        if !paced {
+            p.sets = Default::default();
+            p.schedule = cadence::Schedule::default();
+        }
+    } else if p.schedule.full() {
+        p.finish_oldest(host);
+    }
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     FRAMES_RUN.fetch_add(1, Relaxed);
@@ -2239,6 +2429,7 @@ pub(crate) fn present(
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
+        if !p.schedule.is_empty() { p.catch_up(host); }
         counter.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
@@ -2298,6 +2489,16 @@ pub(crate) fn present(
         layer_saw(p, generator, true, Some(false));
         return aside(p, failed);
     }
+    let slot = if paced { p.schedule.slot() } else { 0 };
+    if let Some(link) = output {
+        // Drop the queue lock before a fallback can call catch_up.
+        let dependency = held(link).before_write(slot);
+        if let Err(e) = dependency {
+            tracing::warn!(error = %e, "FG: display still owns the picture set");
+            return aside(p, failed);
+        }
+    }
+    if paced { p.pictures = p.sets[slot].take(); }
     let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
@@ -2499,7 +2700,8 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
-        p.show(host, Shown::Kept);
+        p.catch_up(host);
+        p.show_picture(host, &pictures, Shown::Kept, p.sent, slot);
         layer_saw(p, generator, true, Some(false));
         return true;
     }
@@ -2509,6 +2711,14 @@ pub(crate) fn present(
     layer_saw(p, generator, true, Some(true));
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    if paced {
+        p.sets[slot] = p.pictures.take();
+        p.schedule.push(p.sent, each, p.interval);
+        drop(presenting);
+        WAITING.notify_one();
+        say_running(generator, each);
+        return true;
+    }
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     p.show(host, Shown::Generated(0));
@@ -3230,13 +3440,13 @@ static SKODAR_REARM: Mutex<crate::fgresume::Rearm> = Mutex::new(crate::fgresume:
 
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
-pub(crate) fn before_resize() {
+pub(crate) fn before_resize() -> bool {
     crate::skodar::resizing();
     // Skodar starts anew after the resize; its lists for the colour without
     // the interface have run.
     *held(&SKODAR_EARLIER) = None;
-    if let Some(p) = held(&SKODAR_SIDE).as_ref() {
-        p.wait();
+    if let Some(p) = held(&SKODAR_SIDE).as_ref() && !p.wait() {
+        return false;
     }
     if crate::streamline::active() && SL_EACH.load(Relaxed) != 0 {
         // Off for the resize (DLSS-G presents on a thread of its own while
@@ -3244,18 +3454,22 @@ pub(crate) fn before_resize() {
         crate::streamline::dlssg(false, SL_EACH.load(Relaxed));
         SL_GIVEN_LAST.store(false, Relaxed);
         *held(&SL_EARLIER) = None;
-        if let Some(p) = held(&SL_SIDE).as_ref() {
-            p.wait();
+        if let Some(p) = held(&SL_SIDE).as_ref() && !p.wait() {
+            return false;
         }
     }
     let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else { return };
+    let Some(p) = presenting.as_mut() else { return true };
+    while let Some(pic) = p.schedule.finish_oldest() { dropped(pic.skipped); }
+    p.schedule = cadence::Schedule::default();
     dropped(p.waiting.len() as u64);
     p.waiting.clear();
     p.anchor = None;
     p.anew = true;
     p.earlier = None;
-    p.wait();
+    if !p.wait() { return false; }
+    p.sets = Default::default();
+    true
 }
 
 /// Whether the steps between shown pictures start when the card has made
@@ -3273,25 +3487,44 @@ fn pacer() {
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
-        // The first generated picture not yet made: once the card has made
-        // it, the pictures that wait move by the time that took, so that
-        // each follows the one before by a whole step. Looked at every half
-        // millisecond; at most a quarter of the title's frame time is
-        // waited for or added, so the title's own picture stays ahead of
-        // its next present.
+        if let Some(p) = presenting.as_mut() && !p.schedule.is_empty() {
+            // SAFETY: a generation list signals this fence before a batch is queued.
+            let completed = unsafe { p.fence.GetCompletedValue() };
+            match p.schedule.tick(completed, Instant::now()) {
+                cadence::Tick::Show(pic) => p.send_scheduled(host, pic, false),
+                cadence::Tick::Fence => {
+                    drop(presenting);
+                    std::thread::sleep(Duration::from_micros(350));
+                    presenting = held(&PRESENTING);
+                }
+                cadence::Tick::At(at) => {
+                    // Recheck the queue after releasing the lock. A resize or
+                    // menu change may have replaced the frame we waited for.
+                    drop(presenting);
+                    let target = at.min(Instant::now() + Duration::from_millis(6));
+                    crate::perf_flags::wait_until(target);
+                    let woke = Instant::now();
+                    presenting = held(&PRESENTING);
+                    if let Some(p) = presenting.as_mut() {
+                        p.schedule.on_wake(target, woke, Instant::now());
+                    }
+                }
+                cadence::Tick::Idle => {}
+            }
+            continue;
+        }
+        // Wait briefly for the first picture. Through 4x keep the original shift.
+        // At 5x and 6x fit the remaining pictures before the title deadline.
         if let Some(p) = presenting.as_mut()
             && let Some((value, since)) = p.anchor
         {
             // SAFETY: our fence.
             let made = unsafe { p.fence.GetCompletedValue() } >= value;
             let took = since.elapsed();
-            let most = p.interval / 4;
+            let most = ready_wait_budget(p.interval, p.waiting.len() as u32);
             if made || took >= most {
                 p.anchor = None;
-                let shift = took.min(most);
-                for (at, _) in p.waiting.iter_mut() {
-                    *at += shift;
-                }
+                apply_ready_delay(&mut p.waiting, since, took.min(most));
             } else {
                 presenting = WAITING
                     .wait_timeout(presenting, Duration::from_micros(500))
@@ -3385,6 +3618,8 @@ mod small_card_tests {
 
     #[test]
     fn under_10_gb_frame_generation_shows_at_most_2x() {
+        assert_eq!(small_card(5, 8018), 1);
+        assert_eq!(small_card(5, 32768), 5);
         assert_eq!(small_card(3, 8018), 1); // the player's "8 GB" card: 4x/3x -> 2x
         assert_eq!(small_card(2, 6144), 1);
         assert_eq!(small_card(1, 8018), 1); // 2x stays

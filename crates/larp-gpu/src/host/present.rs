@@ -5,6 +5,20 @@
 #![allow(clippy::wildcard_imports)]
 
 use super::*;
+use crate::dlssfg::output;
+
+impl Presenter {
+    /// Keep the swap chain and all its resources if either queue is still busy.
+    fn idle_for_resize(&self) -> bool {
+        settle_now(WHY_SYNC);
+        if !crate::dlssfg::before_resize() {
+            return false;
+        }
+        self.output.as_ref().is_none_or(|link| {
+            link.lock().unwrap_or_else(|e| e.into_inner()).drain(std::time::Duration::from_secs(2))
+        })
+    }
+}
 
 impl Host {
     /// Shows `shown`, a title texture's host copy, as frame `frame` (saved
@@ -83,8 +97,7 @@ impl Host {
         // SAFETY: a plain query of a handle, valid or not.
         if presenter.as_ref().is_some_and(|p| unsafe { !IsWindow(Some(p.hwnd)).as_bool() }) {
             tracing::warn!("swap chain: its window was destroyed, made again");
-            settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
+            if !presenter.as_ref()?.idle_for_resize() { return None; }
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none (gamingwithhomie 95df3387d).
             SHOWN_IN.store(0, Ordering::Release);
@@ -102,8 +115,7 @@ impl Host {
         let p = presenter.as_mut()?;
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
-            settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
+            if !p.idle_for_resize() { return None; }
             // SAFETY: no back buffer is held; every submission was waited for.
             // 0: the count it was made with. Asking the count again could change it
             // (a Skodar swap chain's 3 became 2 once F10 named another generator).
@@ -131,15 +143,23 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
-        if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
+        if crate::dlssfg::present(self, &p.swap_chain, p.output.as_ref(), shown, &laid, [own.0, own.1], [width, height], format, read_now) {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
-            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+            let Ok(buffer) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
+            };
+            // Only the queue that owns the swap chain may write its buffers.
+            // All earlier generated pictures have been drained before the
+            // plain path. No output lock is held while submitting to GRAPHICS.
+            let back = match &p.output {
+                Some(link) => link.lock().unwrap_or_else(|e| e.into_inner()).stage(&buffer)
+                    .inspect_err(|e| tracing::warn!(error = %e, "FG: staging the plain frame failed")).ok()?,
+                None => buffer.clone(),
             };
             // Sent ahead ([`late`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
@@ -247,6 +267,10 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
+            if let Some(link) = &p.output {
+                link.lock().unwrap_or_else(|e| e.into_inner()).blit(&back, &buffer)
+                    .inspect_err(|e| tracing::warn!(error = %e, "FG: plain frame copy failed")).ok()?;
+            }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
@@ -289,7 +313,7 @@ impl Host {
             // Presents that the screen's refresh does not hold, where the
             // system has them ([`TEARING`], [`variable_refresh`]).
             TEARING.store(variable_refresh(), Ordering::Relaxed);
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
+            let mut desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
                 Format: format,
@@ -311,6 +335,7 @@ impl Host {
                     .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
                     .and_then(|s| s.cast::<IDXGISwapChain3>())
             });
+            let mut output = None;
             let swap_chain = match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::skodar::swap_chain_made(true, None);
@@ -320,9 +345,32 @@ impl Host {
                     if let Some(Err(e)) = &made {
                         crate::skodar::swap_chain_made(false, Some(e));
                     }
-                    factory
-                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?
+                    let graphics = &self.queues[crate::queues::GRAPHICS];
+                    let dedicated = output::request().and_then(|buffers| {
+                        let mut high = desc;
+                        high.BufferCount = buffers.max(desc.BufferCount);
+                        let attempt = output::Output::new(&self.device, graphics).and_then(|side| {
+                            let chain = factory.CreateSwapChainForHwnd(&side.queue, hwnd, &high, None, None)?
+                                .cast::<IDXGISwapChain3>()?;
+                            Ok((side, chain))
+                        });
+                        match attempt {
+                            Ok((side, chain)) => {
+                                desc = high;
+                                output = Some(std::sync::Arc::new(Mutex::new(side)));
+                                tracing::info!(buffers = desc.BufferCount, "FG: dedicated presentation queue ready");
+                                Some(chain)
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "FG: dedicated presentation unavailable, using graphics queue");
+                                None
+                            }
+                        }
+                    });
+                    match dedicated {
+                        Some(chain) => chain,
+                        None => factory.CreateSwapChainForHwnd(graphics, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
+                    }
                 }
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
@@ -359,6 +407,7 @@ impl Host {
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                output,
                 width,
                 height,
                 format,

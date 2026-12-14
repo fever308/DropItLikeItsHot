@@ -946,7 +946,7 @@ title's 2 only halved its own rate. A value chosen in settings.ini or F10 stays.
   would build up) and F10 says so.
 - **DLSS frame generation** (`LARP_FRAME_GENERATION=2x|3x|4x`, `LARP_FRAME_GENERATOR=dlss`) is larp's own through
   NGX by default: `nvngx_dlssg.dll` in the dlss folder, no Streamline folder needed; larp shows and paces the
-  frames. RTX 50 gives up to 4x; RTX 40 2x, up to 4x with the MFG Unlocker; RTX 20/30 2x with the MFG Unlocker
+  frames. RTX 50 gives up to 4x by default (see `LARP_FG_PRESENT_QUEUE` below for 5x and 6x); RTX 40 2x, up to 4x with the MFG Unlocker; RTX 20/30 2x with the MFG Unlocker
   (held to 2x whatever the unlocked model says); a count the card does not give is held to what it gives, said once
   in the log and on F10's line. Cards under 10 GB of their own memory are held to 2x by every generator (3x and 4x
   filled 8 GB cards until the driver reset them; `LARP_FG_SMALL_CARD_ANY=1` lifts it). RTX 20/30 cards without the
@@ -1601,6 +1601,16 @@ against it); a run whose game gives another value than its console's warns once.
 - `LARP_PRECISE_WAIT=1` (off; 1.3): the title's frame waits and frame generation's pacer sleep to 1.5 ms before
   their time, then yield and spin (the pacer with its lock let go). Costs a core for up to 1.5 ms a wait
   (SomeRandomGame).
+- `LARP_FG_PRESENT_QUEUE=1` (off by default, restart required): request a separate presentation queue
+  and offer 5x or 6x on a native NGX DLSS generator when the RTX 50 card, driver and model report
+  the rate. Select DLSS and the rate in F10, or set `LARP_FRAME_GENERATOR=dlss`,
+  `LARP_FG_BACKEND=ngx` and `LARP_FRAME_GENERATION=5x` or `6x` before launch.
+  Check for `FG: dedicated presentation queue ready` in the log. At these rates the queue waits for
+  the generated pictures, then schedules them before the real frame. A late wake shortens the remaining
+  intervals or skips stale pictures. A queue creation failure logs a warning and leaves the graphics
+  queue in charge. Extra picture sets and swap chain buffers use additional video memory. Other
+  generators and the existing memory limits keep their rate caps. Remove the variable and restart
+  to restore the original queue and rates.
 - `LARP_FG_PACE_SMOOTH=1` (off; 1.3): frame generation's step is 3/4 the last one and 1/4 the newest frame, each held
   to 8-67 ms (default: half and half, 4-100 ms), and the frame time given to FSR held to 4-100 ms (SomeRandomGame).
 - `LARP_FUSED_COMPOSITE=1` (off; 1.3): where the base plane is stretched (not copied whole: not at 1440p native) and

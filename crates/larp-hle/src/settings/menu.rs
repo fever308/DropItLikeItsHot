@@ -117,7 +117,35 @@ fn hidden(s: &State, o: usize) -> bool {
 /// The values of `def` the menu offers on this card (`super::coherent::offered`), default aside.
 fn offered(def: &larp_game::settings::Setting) -> usize {
     let card = card();
-    def.choices.iter().filter(|c| super::coherent::offered(def.key, c.value, card)).count()
+    def.choices.iter().filter(|c| choice_offered(def.key, c.value, card)).count()
+}
+
+// Keep all existing rates selectable. The two higher ones depend on the selected generator
+// and the driver's current NGX offer, which the card family alone cannot establish.
+fn choice_offered(key: &str, value: f64, card: super::coherent::Card) -> bool {
+    if key == "frame_generation" && value > 3.0 {
+        return high_rate_offered(value, larp_gpu::dlssfg::offered().ok());
+    }
+    super::coherent::offered(key, value, card)
+}
+
+fn high_rate_offered(value: f64, offer: Option<(larp_gpu::dlssfg::Generator, u32)>) -> bool {
+    matches!(offer, Some((larp_gpu::dlssfg::Generator::Dlss, limit)) if value <= f64::from(limit))
+}
+
+#[cfg(test)]
+#[test]
+fn extra_rates_track_the_current_generator() {
+    use larp_gpu::dlssfg::Generator::{Dlss, Mvfg, Skodar};
+    for value in [4.0, 5.0] {
+        assert!(!high_rate_offered(value, None));
+        assert!(!high_rate_offered(value, Some((Skodar, 5))));
+        assert!(!high_rate_offered(value, Some((Mvfg, 5))));
+        assert!(!high_rate_offered(value, Some((Dlss, 3))));
+        assert!(high_rate_offered(value, Some((Dlss, 5))));
+    }
+    assert!(high_rate_offered(4.0, Some((Dlss, 4))));
+    assert!(!high_rate_offered(5.0, Some((Dlss, 4))));
 }
 
 /// The host card's features the menu's lists depend on.
@@ -469,7 +497,7 @@ fn step(s: &State, o: usize, e: usize, by: usize) -> usize {
     let mut at = e;
     for _ in 0..n {
         at = (at + by) % n;
-        if at == 0 || super::coherent::offered(def.key, def.choices[at - 1].value, card) {
+        if at == 0 || choice_offered(def.key, def.choices[at - 1].value, card) {
             return at;
         }
     }

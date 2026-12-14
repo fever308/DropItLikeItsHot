@@ -392,15 +392,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // One of the option's own values, by its text.
         Target::HudPlacement | Target::HudScale | Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
-        // The same, or the variable's numbers: 0 none, 1 or 2 one picture
-        // to each frame, 3 two, 4 three.
-        Target::FrameGeneration => match text.trim() {
-            "0" => Some(0.0),
-            "1" | "2" => Some(1.0),
-            "3" => Some(2.0),
-            "4" => Some(3.0),
-            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
-        },
+        Target::FrameGeneration => frame_generation_env(s, &text),
         // Any size `resolution` takes; an unusable one leaves auto.
         Target::OutputSize { .. } => match resolution::resolve(&text) {
             Ok(((w, h), _)) => Some(size(w, h)),
@@ -2060,4 +2052,36 @@ mod lod_tests {
         let said = AtomicU8::new(0);
         assert_eq!((0..20).filter(|_| lod_say(&said)).count(), 16);
     }
+}
+
+/// The environment takes a total multiplier. A bare 1 historically means "on" (2x).
+/// settings.ini uses the choice text, and its numeric fallback is a generated count.
+fn frame_generation_env(s: &Setting, text: &str) -> Option<f64> {
+    match text.trim() {
+        "0" => Some(0.0),
+        "1" | "2" => Some(1.0),
+        "3" => Some(2.0),
+        "4" => Some(3.0),
+        "5" => Some(4.0),
+        "6" => Some(5.0),
+        t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn frame_generation_choices_and_environment_agree() {
+    let s = SETTINGS.iter().find(|s| s.key == "frame_generation").unwrap();
+    for (i, name) in ["off", "2x", "3x", "4x", "5x", "6x"].into_iter().enumerate() {
+        let value = Some(i as f64);
+        assert_eq!(parse(s, name).flatten().map(|j| s.choices[j].value), value);
+        assert_eq!(frame_generation_env(s, name), value);
+        let number = if i == 0 { 0 } else { i + 1 };
+        assert_eq!(frame_generation_env(s, &number.to_string()), value);
+    }
+    assert_eq!(frame_generation_env(s, "1"), Some(1.0));
+    assert_eq!(frame_generation_env(s, " 6X "), Some(5.0));
+    assert_eq!(frame_generation_env(s, "7"), None);
+    assert_eq!(parse(s, "7x"), None);
+    assert_eq!(parse(s, "default"), Some(None));
 }

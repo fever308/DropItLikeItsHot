@@ -13235,6 +13235,7 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    output: Option<crate::dlssfg::output::Link>,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,

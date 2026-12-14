@@ -1,5 +1,10 @@
 ﻿# larp-dilih changelog
 
+## Unreleased
+
+- F10 can offer 5x and 6x frame generation on supported cards. Set `LARP_FG_PRESENT_QUEUE=1`
+  before launch to use a separate presentation queue. The new rates are off by default.
+
 ## dilih-stable 1.4.1 (2026-12-12)
 
 ### Changed
